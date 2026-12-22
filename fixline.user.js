@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Fix Line Breaks - AMSPEC
 // @namespace    http://tampermonkey.net/
-// @version      4.21
+// @version      4.23
 // @description  Limpieza de nodos de texto basura + conversión de zona horaria a Sydney + Import Table de varias tablas (una sección por título) + Import Update (Operation Details/Timings) + modo oscuro
 // @match        https://update.amspec.group/*
 // @grant        none
@@ -116,6 +116,13 @@
     // Aplica limpieza, estilos y manejo de paste en divs .textareafalse
     // ─────────────────────────────────────────────────────────────────────────
 
+    // La página guarda su propio historial de deshacer (historyStack) al recibir
+    // 'input'. Los cambios hechos por código no lo disparan: sin avisar, Ctrl+Z
+    // salta a un estado anterior y se lleva también lo que no se quería deshacer.
+    function notifyInput(div, inputType) {
+        div.dispatchEvent(new InputEvent('input', { bubbles: true, inputType }));
+    }
+
     function applyEditFix() {
         document.querySelectorAll('.textareafalse[contenteditable="true"]').forEach(div => {
             if (div.dataset.fixApplied) return;
@@ -129,6 +136,12 @@
             // Dar estructura de bloque (<div> por línea) para evitar el colapso
             // catastrófico de Chrome al borrar sobre <br> sueltos en la raíz.
             structureLines(div);
+
+            // El historial de la página arrancó con el contenido sin estructurar:
+            // deshacer hasta el inicio devolvería esa estructura plana.
+            if (Array.isArray(div.historyStack) && div.historyStack.length === 1) {
+                div.historyStack[0].content = div.innerHTML;
+            }
 
             div.dataset.fixApplied = "true";
             div.style.whiteSpace = "pre-wrap";
@@ -175,8 +188,12 @@
                 e.stopImmediatePropagation();
 
                 const text = (e.clipboardData || window.clipboardData).getData("text/plain");
-                if (!text) return;
+                if (!text || !window.getSelection().rangeCount) return;
+                pasteText(text);
+                notifyInput(div, "insertFromPaste");
+            }, true);
 
+            function pasteText(text) {
                 const sel = window.getSelection();
                 const range = sel.getRangeAt(0);
                 range.deleteContents();
@@ -281,7 +298,7 @@
                 caretRange.collapse(true);
                 sel.removeAllRanges();
                 sel.addRange(caretRange);
-            }, true);
+            }
 
             div.addEventListener("beforeinput", function(e) {
                 const sel = window.getSelection();
@@ -356,6 +373,7 @@
                 } else if (e.inputType.startsWith("insert") && e.data) {
                     document.execCommand("insertText", false, e.data);
                 }
+                notifyInput(div, e.inputType);
             });
         });
     }
@@ -459,8 +477,16 @@
         // 3) El texto que quedó suelto en la raíz (al desenvolver las líneas) no
         // tiene fuente propia: en el documento guardado se vería con otra fuente
         // que el resto. Envolverlo en el mismo <span> Aptos 11pt que crea la
-        // página (spantextareas) al escribir en la raíz.
+        // página (spantextareas) al escribir en la raíz. Lo mismo para los elementos
+        // inline sin fuente (los títulos <b> de Import Update): quedarían distintos
+        // del texto que los rodea. Lo que ya trae fuente o tamaño se respeta.
         Array.from(container.childNodes).forEach(node => {
+            if (node.nodeType === Node.ELEMENT_NODE && node.tagName !== 'BR' &&
+                !BLOCK_TAGS.test(node.tagName) && node.textContent.trim()) {
+                if (!node.style.fontFamily && !node.hasAttribute('face')) node.style.fontFamily = DEFAULT_FONT_FAMILY;
+                if (!node.style.fontSize && !node.hasAttribute('size')) node.style.fontSize = DEFAULT_FONT_SIZE;
+                return;
+            }
             if (node.nodeType !== Node.TEXT_NODE || !node.nodeValue.trim()) return;
             const span = document.createElement('span');
             span.style.fontFamily = DEFAULT_FONT_FAMILY;
@@ -476,7 +502,15 @@
         const original = window.preparetextarea;
         window.preparetextarea = function() {
             document.querySelectorAll('.textareafalse').forEach(div => {
-                normalizeBreaks(div);
+                // Un fallo al limpiar no puede impedir guardar: ese editor se
+                // envía como estaba.
+                const before = div.innerHTML;
+                try {
+                    normalizeBreaks(div);
+                } catch (err) {
+                    console.error('[fixline] normalizeBreaks failed', err);
+                    div.innerHTML = before;
+                }
             });
             return original.apply(this, arguments);
         };
@@ -546,20 +580,22 @@
             if (period === 'PM' && hours !== 12) hours += 12;
 
             // Fecha del servidor desde el elemento hermano (título del documento).
-            // Sin ella no se sabe qué DST aplica: usar la fecha de hoy en el servidor.
+            // Sin ella no se sabe qué DST aplica: se calcula con la fecha de hoy en el
+            // servidor y se muestra como aproximada, sin inventar la fecha.
             let serverDate = null;
             const parent = el.parentElement;
             if (parent) {
                 for (const sibling of parent.children) {
                     if (sibling === el) continue;
-                    const dm = sibling.textContent.match(/\d+ - (\d{1,2}) (\w{3}) (\d{4}):/);
+                    const dm = sibling.textContent.match(/\d+ - (\d{1,2}) ([A-Z][a-z]{2})[a-z]* (\d{4}):/);
                     if (dm && MONTHS.includes(dm[2])) {
                         serverDate = { day: parseInt(dm[1]), month: MONTHS.indexOf(dm[2]), year: parseInt(dm[3]) };
                         break;
                     }
                 }
             }
-            if (!serverDate) {
+            const dateKnown = serverDate !== null;
+            if (!dateKnown) {
                 const now = new Date(Date.now() + tzOffset(Date.now(), SERVER_TZ));
                 serverDate = { day: now.getUTCDate(), month: now.getUTCMonth(), year: now.getUTCFullYear() };
             }
@@ -573,7 +609,9 @@
             }).format(instant);
 
             el.dataset.tzConverted = 'true';
-            el.innerHTML = `Sydney NSW OPS - Sent at: ${convertedTime}${dateStr ? '<br>' + dateStr : ''}`;
+            el.innerHTML = dateKnown
+                ? `Sydney NSW OPS - Sent at: ${convertedTime}<br>${dateStr}`
+                : `Sydney NSW OPS - Sent at: approx. ${convertedTime}<br>(date not found)`;
         });
     }
 
@@ -728,9 +766,10 @@
         try { return JSON.parse(stored); } catch { localStorage.removeItem(STORAGE_KEY); return null; }
     }
 
-    function flash(el, text, original) {
+    function flash(el, text, original, ms = 2000) {
         el.textContent = text;
-        setTimeout(() => { el.textContent = original; }, 2000);
+        clearTimeout(el._flashTimer);
+        el._flashTimer = setTimeout(() => { el.textContent = original; }, ms);
     }
 
     function addPasteButton() {
@@ -747,6 +786,8 @@
             const payload = readPayload();
             if (!payload) { flash(btn, 'Nothing copied', 'Paste Fields'); return; }
             const data = payload.fields || payload; // backwards compat
+            let pasted = 0;
+            const kept = []; // con valor propio y sin dato en la copia
 
             document.querySelectorAll('table tr').forEach(row => {
                 const select = row.querySelector('select');
@@ -758,29 +799,42 @@
                     input.value = data[label];
                     input.dispatchEvent(new Event('input', { bubbles: true }));
                     input.dispatchEvent(new Event('change', { bubbles: true }));
+                    pasted++;
+                } else if (label && input.value.trim()) {
+                    kept.push(input);
                 }
             });
 
-            flash(btn, '✓ Pasted!', 'Paste Fields');
+            if (!pasted) { flash(btn, 'No matching fields', 'Paste Fields', 4000); return; }
+            // Conservan el valor del documento anterior: marcarlos para revisarlos.
+            kept.forEach(input => {
+                input.style.outline = '2px solid orange';
+                setTimeout(() => { input.style.outline = ''; }, 8000);
+            });
+            flash(btn, `✓ ${pasted} pasted` + (kept.length ? ` · ${kept.length} not in copy` : ''),
+                'Paste Fields', kept.length ? 8000 : 2000);
         });
 
         container.appendChild(btn);
     }
 
-    function injectEmailTags(fieldPrefix, emailsStr) {
-        if (!emailsStr) return;
-        const input = document.getElementById(fieldPrefix + '_input');
-        if (!input) return;
-        const container = input.closest('.internal_container')?.querySelector('.email-input-value_container');
+    function emailField(fieldPrefix) {
+        const container = document.getElementById(fieldPrefix + '_input')
+            ?.closest('.internal_container')?.querySelector('.email-input-value_container');
         const hidden = document.getElementById(fieldPrefix + '_hidden');
-        if (!container || !hidden) return;
+        return container && hidden ? { container, hidden } : null;
+    }
+
+    // Reemplaza los correos del campo; sin correos en la copia lo deja vacío,
+    // para no enviar a destinatarios del documento anterior. Devuelve cuántos puso.
+    function injectEmailTags({ container, hidden }, emailsStr) {
 
         // Clear existing tags
         container.querySelectorAll('.email-input-value').forEach(el => el.remove());
         hidden.value = '';
 
         // Parse and add each email
-        const emails = emailsStr.split(/[,;]\s*/).map(e => e.trim()).filter(Boolean);
+        const emails = (emailsStr || '').split(/[,;]\s*/).map(e => e.trim()).filter(Boolean);
         emails.forEach(email => {
             const tag = document.createElement('span');
             tag.className = 'email-input-value';
@@ -799,6 +853,7 @@
         });
 
         hidden.value = emails.join('; ');
+        return emails.length;
     }
 
     function addPasteEmailsButton() {
@@ -853,10 +908,15 @@
                 flash(h3, 'Nothing copied', 'Paste Emails');
                 return;
             }
-            injectEmailTags('to', emails.to);
-            injectEmailTags('cc', emails.cc);
-            injectEmailTags('bcc', emails.bcc);
-            flash(h3, '✓ Pasted!', 'Paste Emails');
+            const names = ['to', 'cc', 'bcc'];
+            const fields = names.map(emailField);
+            // Los tres o ninguno: a medias quedarían destinatarios mezclados.
+            if (fields.includes(null)) {
+                flash(h3, 'Fields not found', 'Paste Emails', 4000);
+                return;
+            }
+            const [to, cc, bcc] = names.map((name, i) => injectEmailTags(fields[i], emails[name]));
+            flash(h3, `✓ To ${to} · Cc ${cc} · Bcc ${bcc}`, 'Paste Emails', 5000);
         });
 
         container.appendChild(div);
@@ -957,6 +1017,23 @@
     'use strict';
 
     const MAX_COLUMNS = 4; // mismo límite que el import nativo
+
+    // Un import a la vez, con un margen al terminar: el segundo clic de un doble
+    // clic importaba todo de nuevo. Un fallo inesperado (p.ej. la página cambió)
+    // se avisa, porque el import puede haber quedado a medias.
+    let importing = false;
+    async function runImport(task) {
+        if (importing) return;
+        importing = true;
+        try {
+            await task();
+        } catch (err) {
+            console.error('[fixline] import failed', err);
+            alert('Import failed, it may be incomplete — check the sections before saving.\n' + err);
+        } finally {
+            setTimeout(() => { importing = false; }, 600);
+        }
+    }
 
     async function readClipboardHtml() {
         const clipboardItems = await navigator.clipboard.read();
@@ -1088,7 +1165,7 @@
 
         e.preventDefault();
         e.stopImmediatePropagation();
-        importAllTables();
+        runImport(importAllTables);
     }, true);
 
     // ─────────────────────────────────────────────────────────────────────
@@ -1185,7 +1262,12 @@
                 alert(`Could not add a textarea to "${block.title}" — import stopped.`);
                 return;
             }
+            // Dejar que el observer prepare antes el editor recién creado (Sección 2):
+            // con el texto ya puesto metería todas las líneas en un solo bloque.
+            await new Promise(resolve => setTimeout(resolve));
             fillEditor(editor, block.lines);
+            // Al historial de la página: sin esto, Ctrl+Z vaciaba la sección.
+            editor.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertFromPaste' }));
         }
     }
 
@@ -1209,7 +1291,7 @@
         if (!btn) return;
         e.preventDefault();
         e.stopImmediatePropagation();
-        importUpdate(btn);
+        runImport(() => importUpdate(btn));
     }, true);
 
     function setupUpdateButtons() {
