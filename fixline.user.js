@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Fix Line Breaks - AMSPEC
 // @namespace    http://tampermonkey.net/
-// @version      4.26
+// @version      4.27
 // @description  Limpieza de nodos de texto basura + conversión de zona horaria a Sydney + Import Table de varias tablas (una sección por título) + Import Update (Operation Details/Timings) + modo oscuro
 // @match        https://update.amspec.group/*
 // @grant        none
@@ -1746,4 +1746,328 @@
 
     addStyle();
 
+})();
+
+// ─────────────────────────────────────────────────────────────────────────
+// SECTION 9: LISTA DE DOCUMENTOS EN COLUMNAS + TIPO DE UPDATE
+// selection.php muestra cada documento como un solo texto largo con 9 datos
+// separados por " // ", y los updates de un mismo buque salen idénticos.
+// - Cada fila se muestra en columnas. El texto original queda oculto en el DOM,
+//   no se borra: el filtro por fecha de la página lee .doc-details.
+// - Los enviados (history.php) llevan una etiqueta con el tipo de update. La
+//   página no guarda ese dato: se lee del saludo ("Please find below arrival
+//   update…"), solo de las filas a la vista y de a pocas. Un enviado no cambia,
+//   así que el tipo queda en localStorage.
+// - Los borradores no se leen: abrirlos es entrar a la página de edición.
+// - El texto de Search se conserva al abrir un documento y volver.
+// Solo cambia lo que se ve; no toca documentos ni correos.
+// ─────────────────────────────────────────────────────────────────────────
+
+(function() {
+    'use strict';
+
+    if (!window.location.pathname.endsWith('/selection.php')) return;
+
+    const STYLE_ID = 'amspec-doc-list-style';
+    const CACHE_KEY = 'amspec_update_types_v2'; // subir al cambiar cómo se decide el tipo
+    const SEARCH_KEY = 'amspec_list_search';
+    const MAX_PARALLEL = 2;
+    const MAX_FAILURES = 3;
+    const SEPARATOR = /\s+\/\/\s+/;
+    const REF_INDEX = 5;
+
+    // Orden de búsqueda dentro de la frase del saludo.
+    const TYPES = [
+        ['berthing', 'Berthing', /berthing|prospect/i],
+        ['initial', 'Initial', /initial/i],
+        ['arrival', 'Arrival', /arrival/i],
+        ['discharge', 'Discharge', /discharg/i],
+        ['departure', 'Departure', /departure/i],
+    ];
+    // Solo si la frase no nombra ninguno de los anteriores ("departure updates
+    // and Provisional Figures" es Departure).
+    const FALLBACK_TYPES = [
+        ['loading', 'Loading', /\bload(ing)?\b/i],
+        ['figures', 'Figures', /figures/i],
+    ];
+    const LABELS = Object.fromEntries([...TYPES, ...FALLBACK_TYPES].map(([key, label]) => [key, label]));
+
+    const CSS = `
+        .document-list .document-item.amspec-row-ready {
+            padding: 0 !important;
+            border-bottom: 1px solid #e3e3e6 !important;
+        }
+        .document-list .amspec-row-ready:not(.active):not(:hover):not(:focus-within) { background: #fff; }
+        .amspec-row-ready .doc-title, .amspec-row-ready .doc-group { display: none !important; }
+        .amspec-row, .amspec-row-head {
+            display: grid;
+            grid-template-columns: 104px minmax(0, 2.2fr) minmax(0, 2fr) minmax(0, 2fr) minmax(0, 1.3fr) 112px;
+            column-gap: 20px;
+            align-items: center;
+            padding: 9px 16px;
+            font-family: Arial, sans-serif;
+            text-align: left;
+        }
+        .amspec-row-head {
+            padding: 8px 16px;
+            font-size: 12px;
+            font-weight: 600;
+            color: #6b6b73;
+            border-bottom: 1px solid #c9c9cf;
+        }
+        .amspec-cell { min-width: 0; }
+        .amspec-cell > div { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .amspec-main { font-size: 14px; line-height: 20px; color: #2b2b30; }
+        .amspec-sub { font-size: 12px; line-height: 17px; color: #6b6b73; }
+        .amspec-vessel { font-weight: 700; color: #111; }
+        .amspec-when { text-align: right; font-variant-numeric: tabular-nums; }
+        .amspec-wide { grid-column: 2 / 6; }
+        .amspec-type {
+            display: inline-block;
+            box-sizing: border-box;
+            width: 88px;
+            padding: 4px 0;
+            border-radius: 4px;
+            font-size: 12px;
+            font-weight: 700;
+            text-align: center;
+        }
+        .amspec-type[data-type="berthing"]  { background: #e4e4e9; color: #45454f; }
+        .amspec-type[data-type="initial"]   { background: #d6e6fb; color: #134a8e; }
+        .amspec-type[data-type="arrival"]   { background: #e8dcf8; color: #5b2a9b; }
+        .amspec-type[data-type="discharge"] { background: #fbe3c0; color: #7d4600; }
+        .amspec-type[data-type="departure"] { background: #cfeed8; color: #125c2c; }
+        .amspec-type[data-type="loading"]   { background: #d9f0f2; color: #0f5560; }
+        .amspec-type[data-type="figures"]   { background: #f8dbe6; color: #86214b; }
+        .amspec-type[data-type="pending"]   { color: #9a9aa2; font-weight: 400; }
+        .amspec-load { color: #0f5560; font-weight: 700; }
+        @media (max-width: 1100px) {
+            .amspec-row { grid-template-columns: 96px minmax(0, 1fr) minmax(0, 1fr) 96px; }
+            .amspec-row-head, .amspec-row .amspec-optional { display: none; }
+            .amspec-wide { grid-column: 2 / 4; }
+        }
+    `;
+
+    function element(tag, className, text) {
+        const el = document.createElement(tag);
+        if (className) el.className = className;
+        if (text) el.textContent = text;
+        return el;
+    }
+
+    // Celda de dos líneas: dato principal arriba, secundario debajo.
+    function cell(main, sub, className) {
+        const el = element('div', 'amspec-cell ' + (className || ''));
+        el.appendChild(element('div', 'amspec-main', main || '–'));
+        if (sub) el.appendChild(element('div', 'amspec-sub', sub));
+        return el;
+    }
+
+    // ── Datos de la fila ─────────────────────────────────────────────────
+
+    // "01 Dec 2026: BUQUE // PUERTO // CLIENTE // CARGA // OPERACIÓN // REF // …".
+    // La página omite los datos vacíos, así que las posiciones solo valen si la
+    // referencia de AmSpec está en su sitio; si no, `fields` es null.
+    function parseName(name) {
+        const m = name.match(/^(\d{1,2} \w{3} \d{4}):\s*(.*)$/s);
+        if (!m) return null;
+        const parts = m[2].split(SEPARATOR).map(p => p.trim());
+        const inPlace = /^\d{3}-\d{2}-\d{4,}/.test(parts[REF_INDEX] || '');
+        return { date: m[1], text: m[2].trim(), fields: inPlace ? parts : null };
+    }
+
+    // Hora ya convertida a Sydney por la Sección 4: "… Sent at: 9:15 PM<br>1 Dec 2026".
+    function sentAt(group) {
+        const m = group && [...group.childNodes].map(n => n.textContent).join(' ')
+            .match(/Sent at:\s*((?:approx\. )?\d{1,2}:\d{2}\s*[AP]M)\s*(.*)$/i);
+        return m ? { time: m[1], date: m[2].trim() } : null;
+    }
+
+    const shortClient = client => client.replace(/\s+PTY\.?\s+LTD\.?/gi, '');
+
+    function buildRow(item, isSent) {
+        const data = parseName(item.dataset.docname || '');
+        if (!data) return null;
+        const row = element('div', 'amspec-row');
+        row.title = `${item.dataset.docid} - ${item.dataset.docname}`;
+
+        const type = element('div', 'amspec-cell');
+        if (isSent) {
+            const badge = element('span', 'amspec-type', '');
+            badge.dataset.type = 'pending';
+            type.appendChild(badge);
+        } else {
+            type.appendChild(element('div', 'amspec-sub', 'Draft'));
+        }
+        row.appendChild(type);
+
+        if (data.fields) {
+            const [vessel, port, client, cargo, operation, ref, clientRef] = data.fields;
+            const name = cell(vessel, port);
+            name.firstChild.classList.add('amspec-vessel');
+            const product = cell(cargo, operation, 'amspec-optional');
+            // Lo habitual es descarga: una carga tiene que saltar a la vista.
+            if (/load/i.test(operation) && product.lastChild) product.lastChild.classList.add('amspec-load');
+            row.append(name, cell(shortClient(client), clientRef), product, cell(ref, '', 'amspec-optional'));
+        } else {
+            row.appendChild(cell(data.text || '(no name)', '', 'amspec-wide'));
+        }
+
+        const sent = sentAt(item.querySelector('.doc-group'));
+        row.appendChild(sent ? cell(sent.time, sent.date, 'amspec-when') : cell(data.date, '', 'amspec-when'));
+        return row;
+    }
+
+    // ── Tipo de update ───────────────────────────────────────────────────
+
+    let cache = {};
+    try { cache = JSON.parse(localStorage.getItem(CACHE_KEY)) || {}; } catch { /* sin caché: se vuelve a leer */ }
+    Object.keys(cache).forEach(id => { if (!cache[id]) delete cache[id]; });
+
+    // Lo no reconocido ('') vale solo para esta página: si una versión nueva
+    // aprende esa frase, se vuelve a leer.
+    function remember(id, type) {
+        cache[id] = type;
+        const known = Object.fromEntries(Object.entries(cache).filter(([, t]) => t));
+        try { localStorage.setItem(CACHE_KEY, JSON.stringify(known)); } catch { /* sin storage: vale solo para esta página */ }
+    }
+
+    // Tipo según la frase del saludo; '' si no se reconoce (no se adivina). Se
+    // corta en "for/vessel/of": "…arrival update for subject vessel discharging".
+    function typeFromText(text) {
+        const phrases = text.matchAll(/please\s+(?:find|see)\s+(.{0,90})/gi);
+        for (const [, rest] of phrases) {
+            const subject = rest.split(/\b(?:for|vessel|of)\b|[.,:]/i)[0];
+            const found = TYPES
+                .map(([key, , re]) => ({ key, at: subject.search(re) }))
+                .filter(f => f.at >= 0)
+                .sort((a, b) => a.at - b.at)[0];
+            if (found) return found.key;
+            const fallback = FALLBACK_TYPES.find(([, , re]) => re.test(subject));
+            if (fallback) return fallback[0];
+        }
+        return '';
+    }
+
+    // El saludo a veces queda del update anterior ("discharge updates" en un
+    // departure). El calado de salida con valores solo existe al terminar: en 110
+    // enviados reales lo traían todos los Departure y ningún otro bien rotulado.
+    // Berthing queda fuera: podría citar el calado de salida del puerto anterior.
+    const DEPARTURE_DRAFT = /Departure Draft\s*:?\s*Fwd\s*:?\s*\d/i;
+
+    function detectType(text) {
+        const type = typeFromText(text);
+        return type !== 'berthing' && DEPARTURE_DRAFT.test(text) ? 'departure' : type;
+    }
+
+    async function readType(url) {
+        const response = await fetch(url, { credentials: 'same-origin' });
+        // Sesión vencida: responde la página de login con 200.
+        if (!response.ok || !new URL(response.url).pathname.endsWith('/history.php')) {
+            throw new Error('history.php: ' + response.status);
+        }
+        const doc = new DOMParser().parseFromString(await response.text(), 'text/html');
+        doc.querySelectorAll('script, style').forEach(el => el.remove());
+        return detectType(doc.body.textContent.replace(/\s+/g, ' '));
+    }
+
+    function showType(item, type) {
+        const badge = item.querySelector('.amspec-type');
+        if (!badge) return;
+        badge.dataset.type = type || 'pending';
+        badge.textContent = LABELS[type] || '–';
+    }
+
+    const waiting = new Set();
+    let running = 0;
+    let failures = 0;
+
+    function pump() {
+        while (running < MAX_PARALLEL && waiting.size && failures < MAX_FAILURES) {
+            const item = waiting.values().next().value;
+            waiting.delete(item);
+            const id = item.dataset.docid_auto;
+            if (id in cache) { showType(item, cache[id]); continue; }
+            running++;
+            readType(item.closest('a').href)
+                .then(type => { failures = 0; remember(id, type); showType(item, type); })
+                .catch(err => { failures++; console.warn('[fixline] update type', err); })
+                .finally(() => { running--; pump(); });
+        }
+    }
+
+    // Solo las filas a la vista: las que salen antes de leerse se descartan.
+    const viewport = new IntersectionObserver(entries => {
+        entries.forEach(({ target, isIntersecting }) => {
+            if (!isIntersecting) { waiting.delete(target); return; }
+            const id = target.dataset.docid_auto;
+            if (id in cache) {
+                showType(target, cache[id]);
+                viewport.unobserve(target);
+            } else {
+                waiting.add(target);
+            }
+        });
+        pump();
+    });
+
+    // ── Búsqueda ─────────────────────────────────────────────────────────
+
+    // La página recuerda pestaña, fecha y grupo, pero no el texto buscado: al
+    // volver de un documento la lista salía completa. sessionStorage: vale solo
+    // en esta pestaña del navegador.
+    function keepSearch() {
+        const search = document.getElementById('search');
+        if (!search) return;
+        const forget = () => sessionStorage.removeItem(SEARCH_KEY);
+        search.addEventListener('input', () => sessionStorage.setItem(SEARCH_KEY, search.value));
+
+        // La página vacía la búsqueda al cambiar de lista y los filtros al salir
+        // al dashboard. isTrusted: un clic hecho por la propia página no cuenta.
+        document.addEventListener('click', e => {
+            if (e.isTrusted && e.target.closest('#group-titles .hover-effect, [onclick*="clearFilters"]')) forget();
+        }, true);
+
+        const text = search.value || sessionStorage.getItem(SEARCH_KEY);
+        if (!text) return;
+        search.value = text;
+        search.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+
+    // ── Montaje ──────────────────────────────────────────────────────────
+
+    function addHeader(list) {
+        if (list.querySelector('.amspec-row-head') || !list.querySelector('.amspec-row')) return;
+        const head = element('div', 'amspec-row-head');
+        ['Type', 'Vessel / Port', 'Client / Client ref', 'Cargo / Operation', 'AmSpec ref'].forEach(t =>
+            head.appendChild(element('div', '', t)));
+        const isSent = !!list.querySelector('.amspec-type');
+        head.appendChild(element('div', 'amspec-when', isSent ? 'Sent' : 'Date'));
+        list.prepend(head);
+    }
+
+    function enhance() {
+        document.querySelectorAll('.document-list .document-item:not(.amspec-row-ready)').forEach(item => {
+            const link = item.closest('a');
+            const isSent = !!link && new URL(link.href).pathname.endsWith('/history.php');
+            const row = buildRow(item, isSent);
+            if (!row) return; // plantillas: su nombre no lleva estos datos
+            item.appendChild(row);
+            item.classList.add('amspec-row-ready');
+            if (isSent) viewport.observe(item);
+        });
+        document.querySelectorAll('.document-list').forEach(addHeader);
+    }
+
+    function start() {
+        const style = element('style', '', CSS);
+        style.id = STYLE_ID;
+        document.head.appendChild(style);
+        // Después de la conversión de horas (Sección 4) y de que la página reponga
+        // fecha y grupo, que corren en este mismo evento.
+        setTimeout(() => { enhance(); keepSearch(); });
+    }
+
+    if (document.readyState === 'complete') start();
+    else window.addEventListener('load', start);
 })();
