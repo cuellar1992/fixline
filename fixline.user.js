@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Fix Line Breaks - AMSPEC
 // @namespace    http://tampermonkey.net/
-// @version      4.25
+// @version      4.26
 // @description  Limpieza de nodos de texto basura + conversión de zona horaria a Sydney + Import Table de varias tablas (una sección por título) + Import Update (Operation Details/Timings) + modo oscuro
 // @match        https://update.amspec.group/*
 // @grant        none
@@ -1381,8 +1381,9 @@
     // desde el texto, sin pegar HTML del portapapeles tal cual. La página
     // copia el editor a su input oculto al guardar (preparetextarea), así
     // que no hace falta nada más. Los campos del encabezado no se tocan.
-    // El Initial llega como un solo bloque data-update-message y va entero a la
-    // caja del saludo (#descriptioncontent), sin tocar las secciones.
+    // Un bloque data-update-message va a la caja del saludo (#descriptioncontent):
+    // el Initial entero, sin secciones, o el saludo de Arrival/Departure antes de
+    // las suyas.
     // ─────────────────────────────────────────────────────────────────────
 
     const UPDATE_BTN_CLASS = 'amspec-import-update';
@@ -1450,10 +1451,12 @@
                 return;
             }
             fillEditor(greeting, readLines(message));
-            greeting.scrollIntoView({ block: 'center' });
-            return;
         }
         const blocks = readUpdateBlocks(tempDiv);
+        if (message && !blocks.length) {
+            document.getElementById('descriptioncontent').scrollIntoView({ block: 'center' });
+            return;
+        }
         if (!blocks.length) {
             alert('No update in clipboard — use "Copy for Update" in Cargo Report Automation first.');
             return;
@@ -1497,7 +1500,7 @@
             btn.type = 'button';
             btn.className = 'buttonform amspec-keep-color ' + UPDATE_BTN_CLASS;
             btn.textContent = 'Import Update';
-            btn.title = 'Paste "Copy for Update" from Cargo Report Automation (Initial goes to the first text box)';
+            btn.title = 'Paste "Copy for Update" from Cargo Report Automation (greeting and Initial go to the first text box)';
             group.appendChild(btn);
         });
     }
