@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Fix Line Breaks - AMSPEC
 // @namespace    http://tampermonkey.net/
-// @version      4.23
+// @version      4.24
 // @description  Limpieza de nodos de texto basura + conversión de zona horaria a Sydney + Import Table de varias tablas (una sección por título) + Import Update (Operation Details/Timings) + modo oscuro
 // @match        https://update.amspec.group/*
 // @grant        none
@@ -34,7 +34,7 @@
         let n = textNode;
         while (n && n !== root) {
             let s = n[sibling];
-            while (s && s.nodeType === Node.TEXT_NODE && !s.nodeValue.trim()) s = s[sibling];
+            while (s && s.nodeType === Node.TEXT_NODE && !/[^ \t\r\n\f]/.test(s.nodeValue)) s = s[sibling];
             if (s) return s.nodeType === Node.ELEMENT_NODE && LINE_BREAKERS.test(s.tagName);
             n = n.parentNode;
             if (n === root || (n && LINE_BREAKERS.test(n.tagName))) return true;
@@ -66,8 +66,9 @@
             let v = t.nodeValue
                 .replace(/^\s*[\r\n\t]\s*/, ' ')
                 .replace(/\s*[\r\n\t]\s*$/, ' ');
-            if (start) v = v.replace(/^\s+/, '');
-            if (end) v = v.replace(/\s+$/, '');
+            // Sin \s: incluye &nbsp;, que es la sangría que puso el usuario.
+            if (start) v = v.replace(/^[ \t\r\n\f]+/, '');
+            if (end) v = v.replace(/[ \t\r\n\f]+$/, '');
             if (v === '' && t.nodeValue !== '') {
                 t.parentNode && t.parentNode.removeChild(t);
             } else if (v !== t.nodeValue) {
@@ -121,6 +122,148 @@
     // salta a un estado anterior y se lleva también lo que no se quería deshacer.
     function notifyInput(div, inputType) {
         div.dispatchEvent(new InputEvent('input', { bubbles: true, inputType }));
+    }
+
+    // Prepara el HTML del portapapeles para el pegado de la página, que conserva
+    // el formato pero: descarta <strong>/<em> (solo admite <b>/<i>) y deja los
+    // saltos de línea del código fuente (Outlook corta las líneas largas), que con
+    // pre-wrap se verían y se guardarían como saltos reales.
+    function cleanClipboardHtml(html) {
+        const doc = new DOMParser().parseFromString(html, 'text/html');
+        [['strong', 'b'], ['em', 'i']].forEach(([from, to]) => {
+            doc.querySelectorAll(from).forEach(el => {
+                const renamed = doc.createElement(to);
+                if (el.hasAttribute('style')) renamed.setAttribute('style', el.getAttribute('style'));
+                if (el.className) renamed.className = el.className;
+                while (el.firstChild) renamed.appendChild(el.firstChild);
+                el.replaceWith(renamed);
+            });
+        });
+
+        const walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT);
+        const textNodes = [];
+        while (walker.nextNode()) textNodes.push(walker.currentNode);
+        textNodes.forEach(t => {
+            if (t.parentNode.nodeName === 'STYLE') return;
+            if (!keepsWhitespace(t)) {
+                t.nodeValue = t.nodeValue.replace(/[ \t\r\n\f]+/g, ' ');
+            } else if (/[^ \t\r\n\f]/.test(t.nodeValue)) {
+                // La sangría pasa a &nbsp; para que deepClean no la recorte.
+                const startsLine = atLineEdge(t, doc.body, 'previous');
+                const parts = t.nodeValue.split(/\r?\n/).map((part, i) =>
+                    i || startsLine ? part.replace(/^ +/, m => '\u00a0'.repeat(m.length)) : part);
+                t.replaceWith(...parts.flatMap((part, i) => i ? [doc.createElement('br'), part] : [part]));
+            }
+        });
+        // Ya aplicado al texto: en el editor manda su propio pre-wrap.
+        doc.body.querySelectorAll('[style]').forEach(el => {
+            el.style.removeProperty('white-space');
+            if (!el.getAttribute('style')) el.removeAttribute('style');
+        });
+        deepClean(doc.body);
+        splitIntoLines(doc);
+        return doc.documentElement.outerHTML;
+    }
+
+    // Deja el cuerpo pegado como un <div> por línea. Un mensaje copiado de otro
+    // update llega envuelto en una tabla de una celda, con <p> dentro de <span>:
+    // pegado así es un solo bloque, y Backspace en la línea de abajo selecciona la
+    // tabla y borra el mensaje entero. Las tablas de datos y las listas no se tocan.
+    function splitIntoLines(doc) {
+        const CONTAINERS = /^(DIV|P|H[1-6]|BLOCKQUOTE|PRE|SECTION|ARTICLE|HEADER|FOOTER|MAIN|CENTER|ADDRESS)$/;
+        const INHERITED = ['font-weight', 'font-style', 'text-decoration', 'color', 'background-color'];
+        const lines = [];
+        let line = null;      // { el, clones } de la línea abierta
+        let sawBoundary = false;
+
+        const closeLine = () => { line = null; };
+        const openLine = block => {
+            if (line) return;
+            const el = block ? block.cloneNode(false) : doc.createElement('div');
+            line = { el, clones: new Map() };
+            lines.push(el);
+        };
+        const append = (node, block, wrappers) => {
+            openLine(block);
+            let target = line.el;
+            wrappers.forEach(w => {
+                if (!line.clones.has(w)) {
+                    line.clones.set(w, w.cloneNode(false));
+                    target.appendChild(line.clones.get(w));
+                }
+                target = line.clones.get(w);
+            });
+            target.appendChild(node.cloneNode(true));
+        };
+        // El estilo de un contenedor pasa a sus líneas como <span>/<b>.
+        const styleWrapper = el => {
+            if (/^H[1-6]$/.test(el.tagName)) return [doc.createElement('b')];
+            const span = doc.createElement('span');
+            INHERITED.forEach(prop => {
+                const value = el.style.getPropertyValue(prop);
+                if (value) span.style.setProperty(prop, value);
+            });
+            return span.getAttribute('style') ? [span] : [];
+        };
+
+        const visit = (node, block, wrappers) => {
+            if (node.nodeType === Node.TEXT_NODE) {
+                if (line || /[^ \t\r\n\f]/.test(node.nodeValue)) append(node, block, wrappers);
+                return;
+            }
+            if (node.nodeType !== Node.ELEMENT_NODE || /^(STYLE|SCRIPT|META|LINK)$/.test(node.tagName)) return;
+            if (node.tagName === 'BR') {
+                if (node.className === 'Apple-interchange-newline') return;
+                sawBoundary = true;
+                if (!line) append(node, block, []);
+                closeLine();
+                return;
+            }
+            const layoutTable = node.tagName === 'TABLE' && node.querySelectorAll('td, th').length === 1;
+            if (layoutTable || CONTAINERS.test(node.tagName)) {
+                sawBoundary = true;
+                closeLine();
+                const inner = layoutTable ? node.querySelector('td, th') : node;
+                const isParagraph = /^(DIV|P)$/.test(inner.tagName) &&
+                    !inner.querySelector('div, p, table, ul, ol, h1, h2, h3, h4, h5, h6, blockquote, pre');
+                const next = isParagraph ? wrappers : wrappers.concat(styleWrapper(inner));
+                Array.from(inner.childNodes).forEach(n => visit(n, isParagraph ? inner : null, next));
+                closeLine();
+                return;
+            }
+            if (/^(TABLE|UL|OL)$/.test(node.tagName)) {
+                sawBoundary = true;
+                closeLine();
+                lines.push(node.cloneNode(true));
+                return;
+            }
+            if (!node.firstChild) {
+                if (node.tagName === 'IMG') append(node, block, wrappers);
+                return;
+            }
+            Array.from(node.childNodes).forEach(n => visit(n, block, wrappers.concat(node)));
+        };
+        Array.from(doc.body.childNodes).forEach(n => visit(n, null, []));
+
+        // Un trozo dentro de una línea se queda inline: se pega en el cursor.
+        if (!sawBoundary) return;
+        const isBlank = el => !/[^ \t\r\n\f\u00a0]/.test(el.textContent) && !/^(TABLE|UL|OL)$/.test(el.tagName) && !el.querySelector('img');
+        while (lines.length > 1 && isBlank(lines[lines.length - 1])) lines.pop();
+        // Una sola línea (p.ej. una celda de Excel) también se pega en el cursor.
+        const single = lines.length === 1 && /^(DIV|P)$/.test(lines[0].tagName) && !lines[0].className;
+        const styles = Array.from(doc.body.querySelectorAll('style'));
+        doc.body.replaceChildren(...styles, ...(single ? Array.from(lines[0].childNodes) : lines));
+    }
+
+    // true si el origen mostraba los espacios y saltos de `textNode` tal cual
+    // (<pre>, o texto copiado de un editor con pre-wrap como este mismo).
+    function keepsWhitespace(textNode) {
+        for (let el = textNode.parentElement; el; el = el.parentElement) {
+            const ws = el.style.whiteSpace || el.style.whiteSpaceCollapse;
+            if (ws) return /pre|break-spaces/.test(ws);
+            if (el.tagName === 'PRE') return true;
+        }
+        return false;
     }
 
     function applyEditFix() {
@@ -183,15 +326,51 @@
                 return !!block && div.contains(block);
             }
 
+            // Con formato pega la página (relayPaste); el texto plano se pega aquí,
+            // porque la página deja los \n sueltos dentro de una sola línea.
+            let relaying = false;
             div.addEventListener("paste", function(e) {
+                if (relaying) return;
                 e.preventDefault();
                 e.stopImmediatePropagation();
 
-                const text = (e.clipboardData || window.clipboardData).getData("text/plain");
-                if (!text || !window.getSelection().rangeCount) return;
-                pasteText(text);
+                const data = e.clipboardData || window.clipboardData;
+                const text = data.getData("text/plain");
+                const html = data.getData("text/html");
+                if ((!text && !html) || !window.getSelection().rangeCount) return;
+                if (!html || !relayPaste(html, text)) {
+                    if (!text) return;
+                    pasteText(text);
+                }
                 notifyInput(div, "insertFromPaste");
             }, true);
+
+            // Reenvía el pegado a la página con el HTML ya limpio. Devuelve false si
+            // la página no lo atendió, para pegar al menos el texto.
+            function relayPaste(html, text) {
+                const clipboardData = new DataTransfer();
+                clipboardData.setData("text/html", cleanClipboardHtml(html));
+                clipboardData.setData("text/plain", text);
+
+                // Borrar antes la selección: la página, si cruza varias líneas, deja
+                // sin unir las dos mitades alrededor de lo pegado.
+                if (!deleteAcrossLines()) window.getSelection().getRangeAt(0).deleteContents();
+                if (!div.firstChild) {
+                    const lineDiv = document.createElement("div");
+                    fillLine(lineDiv, "");
+                    div.appendChild(lineDiv);
+                    window.getSelection().collapse(lineDiv, 0);
+                }
+
+                const relayed = new ClipboardEvent("paste", { clipboardData, bubbles: true, cancelable: true });
+                relaying = true;
+                try {
+                    div.dispatchEvent(relayed);
+                } finally {
+                    relaying = false;
+                }
+                return relayed.defaultPrevented;
+            }
 
             function pasteText(text) {
                 const sel = window.getSelection();
@@ -300,19 +479,17 @@
                 sel.addRange(caretRange);
             }
 
-            div.addEventListener("beforeinput", function(e) {
+            // Borra la selección si cruza más de una línea y deja el cursor en el punto
+            // de unión. Devuelve false, sin tocar nada, si no las cruza.
+            function deleteAcrossLines() {
                 const sel = window.getSelection();
-                if (!sel.rangeCount) return;
+                if (!sel.rangeCount) return false;
                 const range = sel.getRangeAt(0);
-                if (range.collapsed) return; // sin selección: el manejo nativo (incl. Backspace en límite de línea) ya funciona bien
-
-                // Solo escritura/borrado. Formato (Ctrl+B, etc.) y deshacer van nativos:
-                // antes se interceptaban también y borraban el texto seleccionado.
-                if (!/^(insert|delete)/.test(e.inputType)) return;
+                if (range.collapsed) return false; // sin selección: el manejo nativo (incl. Backspace en límite de línea) ya funciona bien
 
                 const startLine = lineDivOf(range.startContainer);
                 const endLine = lineDivOf(range.endContainer);
-                if (!startLine || !endLine || startLine === endLine) return; // selección dentro de una sola línea: comportamiento nativo OK
+                if (!startLine || !endLine || startLine === endLine) return false; // selección dentro de una sola línea: comportamiento nativo OK
 
                 // La selección cruza más de un <div> de línea (p.ej. triple-click que se
                 // extiende al <div> siguiente en vez de pararse en el límite del bloque).
@@ -320,9 +497,8 @@
                 // forma inconsistente — a veces sin dejar separador alguno entre las dos
                 // líneas — perdiendo el límite. Borramos a mano con rangos (conserva
                 // negrita, spans y tablas; reconstruir con texto plano aplanaba el
-                // mensaje entero cuando venía envuelto en <table>) y luego delegamos la
-                // inserción en execCommand, ya con la selección colapsada.
-                e.preventDefault();
+                // mensaje entero cuando venía envuelto en <table>); quien llama inserta
+                // después, ya con la selección colapsada.
 
                 // El triple-click de Chrome a veces extiende la selección hasta el
                 // inicio literal del <div> siguiente SIN seleccionar ningún carácter
@@ -367,6 +543,21 @@
 
                 sel.removeAllRanges();
                 sel.addRange(delRange);
+                return true;
+            }
+
+            // Tecla muerta (´ + a) o IME: su beforeinput no se puede cancelar, así que
+            // insertar ahí duplicaba el acento. Borrar antes de que empiece la
+            // composición y dejar que el navegador escriba.
+            div.addEventListener("compositionstart", deleteAcrossLines);
+
+            div.addEventListener("beforeinput", function(e) {
+                if (e.isComposing || e.inputType === "insertCompositionText") return;
+                // Solo escritura/borrado. Formato (Ctrl+B, etc.) y deshacer van nativos:
+                // antes se interceptaban también y borraban el texto seleccionado.
+                if (!/^(insert|delete)/.test(e.inputType)) return;
+                if (!deleteAcrossLines()) return;
+                e.preventDefault();
 
                 if (e.inputType === "insertParagraph" || e.inputType === "insertLineBreak") {
                     document.execCommand(e.inputType);
@@ -474,7 +665,16 @@
             node.parentNode.replaceChild(fragment, node);
         });
 
-        // 3) El texto que quedó suelto en la raíz (al desenvolver las líneas) no
+        // 3) La sangría escrita en el editor son espacios normales (pre-wrap), que en
+        // el correo no se ven y deepClean quita al reabrir. Como &nbsp; se conserva.
+        const indentWalker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT, null, false);
+        while ((tn = indentWalker.nextNode())) {
+            if (/^ +[^ \t\r\n\f]/.test(tn.nodeValue) && atLineEdge(tn, container, 'previous')) {
+                tn.nodeValue = tn.nodeValue.replace(/^ +/, m => '\u00a0'.repeat(m.length));
+            }
+        }
+
+        // 4) El texto que quedó suelto en la raíz (al desenvolver las líneas) no
         // tiene fuente propia: en el documento guardado se vería con otra fuente
         // que el resto. Envolverlo en el mismo <span> Aptos 11pt que crea la
         // página (spantextareas) al escribir en la raíz. Lo mismo para los elementos
@@ -1397,6 +1597,7 @@
         if (enabled && !style) {
             style = document.createElement('style');
             style.id = STYLE_ID;
+            style.media = 'screen'; // al imprimir, colores originales
             style.textContent = CSS;
             (document.head || document.documentElement).appendChild(style);
         } else if (!enabled && style) {
