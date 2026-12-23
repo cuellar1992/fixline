@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Fix Line Breaks - AMSPEC
 // @namespace    http://tampermonkey.net/
-// @version      4.24
+// @version      4.25
 // @description  Limpieza de nodos de texto basura + conversión de zona horaria a Sydney + Import Table de varias tablas (una sección por título) + Import Update (Operation Details/Timings) + modo oscuro
 // @match        https://update.amspec.group/*
 // @grant        none
@@ -1380,20 +1380,25 @@
     // crea con el "Add Textarea" nativo (o se reusa uno vacío) y se arma
     // desde el texto, sin pegar HTML del portapapeles tal cual. La página
     // copia el editor a su input oculto al guardar (preparetextarea), así
-    // que no hace falta nada más. El saludo (#descriptioncontent) y los
-    // campos del encabezado no se tocan.
+    // que no hace falta nada más. Los campos del encabezado no se tocan.
+    // El Initial llega como un solo bloque data-update-message y va entero a la
+    // caja del saludo (#descriptioncontent), sin tocar las secciones.
     // ─────────────────────────────────────────────────────────────────────
 
     const UPDATE_BTN_CLASS = 'amspec-import-update';
 
-    // [{title, lines: [{text, bold}]}]; línea en blanco = text ''.
+    // [{text, bold}] por línea; línea en blanco = text ''.
+    function readLines(block) {
+        return [...block.children].map(div => ({
+            text: div.textContent.replace(/ /g, ' '),
+            bold: !!div.querySelector('b, strong'),
+        }));
+    }
+
     function readUpdateBlocks(root) {
         return [...root.querySelectorAll('[data-update-section]')].map(block => ({
             title: block.getAttribute('data-update-section').trim(),
-            lines: [...block.children].map(div => ({
-                text: div.textContent.replace(/ /g, ' '),
-                bold: !!div.querySelector('b, strong'),
-            })),
+            lines: readLines(block),
         })).filter(b => b.title && b.lines.length);
     }
 
@@ -1411,6 +1416,8 @@
             }
             return div;
         }));
+        // Al historial de la página: sin esto, Ctrl+Z vaciaba la sección.
+        editor.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertFromPaste' }));
     }
 
     // Editor vacío de la sección o uno nuevo vía "Add Textarea".
@@ -1435,9 +1442,20 @@
         }
         const tempDiv = document.createElement('div');
         tempDiv.innerHTML = htmlText || '';
+        const message = tempDiv.querySelector('[data-update-message]');
+        if (message) {
+            const greeting = document.getElementById('descriptioncontent');
+            if (!greeting) {
+                alert('Could not find the first text box — import stopped.');
+                return;
+            }
+            fillEditor(greeting, readLines(message));
+            greeting.scrollIntoView({ block: 'center' });
+            return;
+        }
         const blocks = readUpdateBlocks(tempDiv);
         if (!blocks.length) {
-            alert('No Operation Details / Timings in clipboard — use "Copy for Update" in Cargo Report Automation first.');
+            alert('No update in clipboard — use "Copy for Update" in Cargo Report Automation first.');
             return;
         }
 
@@ -1466,8 +1484,6 @@
             // con el texto ya puesto metería todas las líneas en un solo bloque.
             await new Promise(resolve => setTimeout(resolve));
             fillEditor(editor, block.lines);
-            // Al historial de la página: sin esto, Ctrl+Z vaciaba la sección.
-            editor.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertFromPaste' }));
         }
     }
 
@@ -1481,7 +1497,7 @@
             btn.type = 'button';
             btn.className = 'buttonform amspec-keep-color ' + UPDATE_BTN_CLASS;
             btn.textContent = 'Import Update';
-            btn.title = 'Operation Details + Timings from "Copy for Update" (Cargo Report Automation)';
+            btn.title = 'Paste "Copy for Update" from Cargo Report Automation (Initial goes to the first text box)';
             group.appendChild(btn);
         });
     }
