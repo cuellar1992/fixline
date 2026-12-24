@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Fix Line Breaks - AMSPEC
 // @namespace    http://tampermonkey.net/
-// @version      4.28
+// @version      4.29
 // @description  Limpieza de nodos de texto basura + conversión de zona horaria a Sydney + Import Table de varias tablas (una sección por título) + Import Update (Operation Details/Timings) + modo oscuro
 // @match        https://update.amspec.group/*
 // @grant        none
@@ -12,10 +12,11 @@
 
 // ─────────────────────────────────────────────────────────────────────────
 // SECTION 0: ARRANQUE
-// El script corre en document-start solo para ocultar la lista de selection.php
-// antes de que se pinte: si no, se ve la original hasta que la Sección 9 arma las
-// columnas. Las secciones esperan a que el HTML esté completo y a que corran los
-// DOMContentLoaded de la página (setTimeout), como con document-idle.
+// El script corre en document-start para que no se vea la página sin arreglar: la
+// lista de selection.php se oculta hasta que la Sección 9 arma las columnas, y el
+// modo oscuro (Sección 7) se aplica ya. Las demás secciones esperan a que el HTML
+// esté completo y a que corran los DOMContentLoaded de la página (setTimeout),
+// como con document-idle.
 // ─────────────────────────────────────────────────────────────────────────
 
 // Hoja sin elemento <style>: en document-start puede no existir ni <html>.
@@ -1567,15 +1568,16 @@ whenReady(function() {
 // elementos con fondo rojo AmSpec (barra, menú, botones) también, para que
 // queden en su rojo oscuro original en vez de un salmón claro que encandila.
 // Es solo visual: no toca el contenido del documento que se guarda o se envía.
-// Botón flotante 🌙/☀️ abajo a la izquierda; la elección queda en
-// localStorage (activo por defecto).
+// Botón de sol/luna en la barra de la página, a la izquierda de sus íconos; sin
+// barra, flotante abajo a la izquierda. La elección queda en localStorage
+// (activo por defecto).
+// Corre en document-start, sin whenReady: si no, se ve el fondo blanco al abrir.
 // ─────────────────────────────────────────────────────────────────────────
 
-whenReady(function() {
+(function() {
     'use strict';
 
     const STORAGE_KEY = 'amspec_dark_mode';
-    const STYLE_ID = 'amspec-dark-style';
     const BUTTON_ID = 'amspec-dark-toggle';
     const REVERT = 'invert(1) hue-rotate(180deg)';
     const KEEP_CLASS = 'amspec-keep-color';
@@ -1587,8 +1589,7 @@ whenReady(function() {
         }
         img, video, picture, canvas, iframe,
         [style*="background-image"],
-        .${KEEP_CLASS},
-        #${BUTTON_ID} {
+        .${KEEP_CLASS} {
             filter: ${REVERT};
         }
         /* Dentro de un elemento ya re-invertido, una imagen quedaría en negativo. */
@@ -1608,6 +1609,49 @@ whenReady(function() {
         }
     `;
 
+    // Sin fondo ni borde hasta pasar el mouse. Va en los dos temas. En la barra roja
+    // (ya re-invertida) es blanco; flotante, el filtro global lo oscurece solo.
+    const BUTTON_CSS = `
+        button#${BUTTON_ID}.amspec-theme {
+            all: unset;
+            box-sizing: border-box;
+            display: grid;
+            place-items: center;
+            flex: none;
+            width: 36px;
+            height: 36px;
+            border-radius: 8px;
+            color: rgba(255, 255, 255, 0.85);
+            cursor: pointer;
+            transition: background-color 150ms, color 150ms;
+        }
+        button#${BUTTON_ID}.amspec-theme:hover { background: rgba(255, 255, 255, 0.16); color: #fff; }
+        button#${BUTTON_ID}.amspec-theme:active { scale: 0.94; }
+        button#${BUTTON_ID}.amspec-theme:focus-visible { outline: 2px solid currentColor; outline-offset: 1px; }
+        button#${BUTTON_ID}.amspec-theme.amspec-floating {
+            position: fixed;
+            left: 16px;
+            bottom: 16px;
+            z-index: 2147483647;
+            background: #fff;
+            color: #52525b;
+            box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.12);
+        }
+        button#${BUTTON_ID}.amspec-theme.amspec-floating:hover { background: #f1f1f3; color: #18181b; }
+        #${BUTTON_ID} svg { width: 20px; height: 20px; display: block; pointer-events: none; }
+        @media print { button#${BUTTON_ID}.amspec-theme { display: none; } }
+    `;
+    const icon = shapes => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${shapes}</svg>`;
+    const SUN = icon('<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>');
+    const MOON = icon('<path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/>');
+
+    // Hoja sin elemento <style>: en document-start puede no existir ni <html>.
+    const sheet = new CSSStyleSheet({ media: 'screen' }); // al imprimir, colores originales
+    sheet.replaceSync(CSS);
+    const buttonSheet = new CSSStyleSheet();
+    buttonSheet.replaceSync(BUTTON_CSS);
+    document.adoptedStyleSheets = [...document.adoptedStyleSheets, buttonSheet];
+
     function isBrandRed(el) {
         const parts = (getComputedStyle(el).backgroundColor.match(/[\d.]+/g) || []).map(Number);
         const [r, g, b, a = 1] = parts;
@@ -1618,17 +1662,21 @@ whenReady(function() {
     // lo volvería a invertir.
     function markBrandRed() {
         if (!enabled || !document.body) return;
+        // Mientras carga, un editor puede no ser editable todavía.
+        const editors = '[contenteditable="true"]' + (document.readyState === 'loading' ? ', .textareafalse' : '');
         document.querySelectorAll('body *').forEach(el => {
             if (el.classList.contains(KEEP_CLASS) || el.id === BUTTON_ID) return;
             if (el.parentElement && el.parentElement.closest('.' + KEEP_CLASS)) return;
             // La clase quedaría guardada en el HTML del documento.
-            if (el.closest('[contenteditable="true"]')) return;
+            if (el.closest(editors)) return;
             if (isBrandRed(el)) el.classList.add(KEEP_CLASS);
         });
     }
 
     let markTimer = null;
     function scheduleMark() {
+        // Mientras carga, antes de pintar: si no, el rojo se ve salmón un instante.
+        if (document.readyState === 'loading') { markBrandRed(); return; }
         clearTimeout(markTimer);
         markTimer = setTimeout(markBrandRed, 200);
     }
@@ -1638,21 +1686,14 @@ whenReady(function() {
     })();
 
     function apply() {
-        let style = document.getElementById(STYLE_ID);
-        if (enabled && !style) {
-            style = document.createElement('style');
-            style.id = STYLE_ID;
-            style.media = 'screen'; // al imprimir, colores originales
-            style.textContent = CSS;
-            (document.head || document.documentElement).appendChild(style);
-        } else if (!enabled && style) {
-            style.remove();
-        }
+        const others = document.adoptedStyleSheets.filter(s => s !== sheet);
+        document.adoptedStyleSheets = enabled ? [...others, sheet] : others;
         if (enabled) markBrandRed();
         const btn = document.getElementById(BUTTON_ID);
         if (btn) {
-            btn.textContent = enabled ? '☀️' : '🌙';
+            btn.innerHTML = enabled ? SUN : MOON;
             btn.title = enabled ? 'Light mode' : 'Dark mode';
+            btn.setAttribute('aria-label', btn.title);
         }
     }
 
@@ -1661,18 +1702,15 @@ whenReady(function() {
         const btn = document.createElement('button');
         btn.id = BUTTON_ID;
         btn.type = 'button';
-        btn.style.cssText = [
-            'position:fixed', 'left:16px', 'bottom:16px', 'z-index:2147483647',
-            'width:40px', 'height:40px', 'border-radius:50%', 'border:1px solid #888',
-            'background:#2b2b2f', 'color:#fff', 'font-size:18px', 'line-height:1',
-            'cursor:pointer', 'box-shadow:0 2px 6px rgba(0,0,0,.4)', 'padding:0',
-        ].join(';');
+        const bar = document.querySelector('#header .profile');
+        btn.className = bar ? 'amspec-theme' : 'amspec-theme amspec-floating';
         btn.addEventListener('click', () => {
             enabled = !enabled;
             try { localStorage.setItem(STORAGE_KEY, enabled ? 'on' : 'off'); } catch { /* sin storage: vale solo para esta página */ }
             apply();
         });
-        document.body.appendChild(btn);
+        if (bar) bar.prepend(btn);
+        else document.body.appendChild(btn);
         apply();
     }
 
@@ -1683,9 +1721,9 @@ whenReady(function() {
         addToggle();
     }
     // Popups, secciones nuevas, etc.: marcar sus elementos rojos al aparecer.
-    new MutationObserver(scheduleMark).observe(document.documentElement, { childList: true, subtree: true });
+    new MutationObserver(scheduleMark).observe(document, { childList: true, subtree: true });
 
-});
+})();
 
 // ─────────────────────────────────────────────────────────────────────────
 // SECTION 8: FEEDBACK VISUAL DE BOTONES Y PESTAÑA ACTIVA
