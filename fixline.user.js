@@ -1,15 +1,41 @@
 // ==UserScript==
 // @name         Fix Line Breaks - AMSPEC
 // @namespace    http://tampermonkey.net/
-// @version      4.27
+// @version      4.28
 // @description  Limpieza de nodos de texto basura + conversión de zona horaria a Sydney + Import Table de varias tablas (una sección por título) + Import Update (Operation Details/Timings) + modo oscuro
 // @match        https://update.amspec.group/*
 // @grant        none
+// @run-at       document-start
 // @updateURL    https://raw.githubusercontent.com/cuellar1992/fixline/main/fixline.user.js
 // @downloadURL  https://raw.githubusercontent.com/cuellar1992/fixline/main/fixline.user.js
 // ==/UserScript==
 
-(function() {
+// ─────────────────────────────────────────────────────────────────────────
+// SECTION 0: ARRANQUE
+// El script corre en document-start solo para ocultar la lista de selection.php
+// antes de que se pinte: si no, se ve la original hasta que la Sección 9 arma las
+// columnas. Las secciones esperan a que el HTML esté completo y a que corran los
+// DOMContentLoaded de la página (setTimeout), como con document-idle.
+// ─────────────────────────────────────────────────────────────────────────
+
+// Hoja sin elemento <style>: en document-start puede no existir ni <html>.
+const listHideSheet = new CSSStyleSheet();
+
+function whenReady(section) {
+    if (document.readyState !== 'loading') { section(); return; }
+    document.addEventListener('DOMContentLoaded', () => setTimeout(section));
+}
+
+if (window.location.pathname.endsWith('/selection.php') && document.readyState === 'loading') {
+    // La animación es el seguro: si algo falla, la lista aparece sola a los 5 s.
+    listHideSheet.replaceSync(`
+        .document-list { visibility: hidden; animation: amspec-list-reveal 0s 5s forwards; }
+        @keyframes amspec-list-reveal { to { visibility: visible; } }
+    `);
+    document.adoptedStyleSheets = [...document.adoptedStyleSheets, listHideSheet];
+}
+
+whenReady(function() {
     'use strict';
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -873,7 +899,7 @@
     });
     observer.observe(document.body, { childList: true, subtree: true });
 
-})();
+});
 
 // ─────────────────────────────────────────────────────────────────────────
 // SECTION 5: COPY / PASTE FIELDS BETWEEN HISTORY AND EDIT FORM
@@ -881,7 +907,7 @@
 // edit.php    → "Paste Fields" button inside #buttonback → fills inputs
 // ─────────────────────────────────────────────────────────────────────────
 
-(function() {
+whenReady(function() {
     'use strict';
 
     const STORAGE_KEY = 'amspec_copied_fields';
@@ -1190,7 +1216,7 @@
         setupCopyPaste();
     }
 
-})();
+});
 
 // ─────────────────────────────────────────────────────────────────────────
 // SECTION 6: IMPORT TABLE — VARIAS TABLAS, UNA SECCIÓN POR TÍTULO (+ IMPORT UPDATE, al final)
@@ -1213,7 +1239,7 @@
 // de exponer esas funciones, no intercepta y queda el import original.
 // ─────────────────────────────────────────────────────────────────────────
 
-(function() {
+whenReady(function() {
     'use strict';
 
     const MAX_COLUMNS = 4; // mismo límite que el import nativo
@@ -1530,7 +1556,7 @@
         setupUpdateButtons();
     }
 
-})();
+});
 
 // ─────────────────────────────────────────────────────────────────────────
 // SECTION 7: MODO OSCURO
@@ -1545,7 +1571,7 @@
 // localStorage (activo por defecto).
 // ─────────────────────────────────────────────────────────────────────────
 
-(function() {
+whenReady(function() {
     'use strict';
 
     const STORAGE_KEY = 'amspec_dark_mode';
@@ -1659,7 +1685,7 @@
     // Popups, secciones nuevas, etc.: marcar sus elementos rojos al aparecer.
     new MutationObserver(scheduleMark).observe(document.documentElement, { childList: true, subtree: true });
 
-})();
+});
 
 // ─────────────────────────────────────────────────────────────────────────
 // SECTION 8: FEEDBACK VISUAL DE BOTONES Y PESTAÑA ACTIVA
@@ -1676,7 +1702,7 @@
 //   seleccionada queda marcada; el foco con teclado se ve con un contorno.
 // ─────────────────────────────────────────────────────────────────────────
 
-(function() {
+whenReady(function() {
     'use strict';
 
     const STYLE_ID = 'amspec-button-feedback-style';
@@ -1746,7 +1772,7 @@
 
     addStyle();
 
-})();
+});
 
 // ─────────────────────────────────────────────────────────────────────────
 // SECTION 9: LISTA DE DOCUMENTOS EN COLUMNAS + TIPO DE UPDATE
@@ -1763,13 +1789,13 @@
 // Solo cambia lo que se ve; no toca documentos ni correos.
 // ─────────────────────────────────────────────────────────────────────────
 
-(function() {
+whenReady(function() {
     'use strict';
 
     if (!window.location.pathname.endsWith('/selection.php')) return;
 
     const STYLE_ID = 'amspec-doc-list-style';
-    const CACHE_KEY = 'amspec_update_types_v2'; // subir al cambiar cómo se decide el tipo
+    const CACHE_KEY = 'amspec_update_types_v3'; // subir al cambiar cómo se decide el tipo
     const SEARCH_KEY = 'amspec_list_search';
     const MAX_PARALLEL = 2;
     const MAX_FAILURES = 3;
@@ -1780,6 +1806,8 @@
     const TYPES = [
         ['berthing', 'Berthing', /berthing|prospect/i],
         ['initial', 'Initial', /initial/i],
+        // Gana a Arrival porque empieza antes en la frase.
+        ['pre-arrival', 'Pre-Arrival', /\bpre[\s\-\u2010-\u2015]*arrival/i],
         ['arrival', 'Arrival', /arrival/i],
         ['discharge', 'Discharge', /discharg/i],
         ['departure', 'Departure', /departure/i],
@@ -1834,6 +1862,7 @@
         }
         .amspec-type[data-type="berthing"]  { background: #e4e4e9; color: #45454f; }
         .amspec-type[data-type="initial"]   { background: #d6e6fb; color: #134a8e; }
+        .amspec-type[data-type="pre-arrival"] { background: #fff; color: #5b2a9b; box-shadow: inset 0 0 0 1px #b79be0; }
         .amspec-type[data-type="arrival"]   { background: #e8dcf8; color: #5b2a9b; }
         .amspec-type[data-type="discharge"] { background: #fbe3c0; color: #7d4600; }
         .amspec-type[data-type="departure"] { background: #cfeed8; color: #125c2c; }
@@ -1952,12 +1981,14 @@
     // El saludo a veces queda del update anterior ("discharge updates" en un
     // departure). El calado de salida con valores solo existe al terminar: en 110
     // enviados reales lo traían todos los Departure y ningún otro bien rotulado.
-    // Berthing queda fuera: podría citar el calado de salida del puerto anterior.
+    // Berthing y Pre-Arrival quedan fuera: podrían citar el calado de salida del
+    // puerto anterior.
+    const BEFORE_ARRIVAL = ['berthing', 'pre-arrival'];
     const DEPARTURE_DRAFT = /Departure Draft\s*:?\s*Fwd\s*:?\s*\d/i;
 
     function detectType(text) {
         const type = typeFromText(text);
-        return type !== 'berthing' && DEPARTURE_DRAFT.test(text) ? 'departure' : type;
+        return !BEFORE_ARRIVAL.includes(type) && DEPARTURE_DRAFT.test(text) ? 'departure' : type;
     }
 
     async function readType(url) {
@@ -1981,8 +2012,10 @@
     const waiting = new Set();
     let running = 0;
     let failures = 0;
+    let pageLoaded = false; // antes, la página aún no aplicó sus filtros: se leerían filas de más
 
     function pump() {
+        if (!pageLoaded) return;
         while (running < MAX_PARALLEL && waiting.size && failures < MAX_FAILURES) {
             const item = waiting.values().next().value;
             waiting.delete(item);
@@ -2063,11 +2096,25 @@
         const style = element('style', '', CSS);
         style.id = STYLE_ID;
         document.head.appendChild(style);
-        // Después de la conversión de horas (Sección 4) y de que la página reponga
-        // fecha y grupo, que corren en este mismo evento.
-        setTimeout(() => { enhance(); keepSearch(); });
+        // Las horas ya están convertidas: la Sección 4 corre antes que esta.
+        try {
+            enhance();
+        } finally {
+            document.adoptedStyleSheets = document.adoptedStyleSheets.filter(s => s !== listHideSheet);
+        }
+        if (document.readyState === 'complete') afterLoad();
+        else window.addEventListener('load', afterLoad);
     }
 
-    if (document.readyState === 'complete') start();
-    else window.addEventListener('load', start);
-})();
+    // La página repone fecha y grupo en su propio load: la búsqueda va después.
+    function afterLoad() {
+        setTimeout(() => {
+            pageLoaded = true;
+            enhance();
+            keepSearch();
+            pump();
+        });
+    }
+
+    start();
+});
