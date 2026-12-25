@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Fix Line Breaks - AMSPEC
 // @namespace    http://tampermonkey.net/
-// @version      4.29
+// @version      4.30
 // @description  Limpieza de nodos de texto basura + conversión de zona horaria a Sydney + Import Table de varias tablas (una sección por título) + Import Update (Operation Details/Timings) + modo oscuro
 // @match        https://update.amspec.group/*
 // @grant        none
@@ -827,7 +827,14 @@ whenReady(function() {
                 serverDate = { day: now.getUTCDate(), month: now.getUTCMonth(), year: now.getUTCFullYear() };
             }
 
-            const instant = new Date(zonedToUtc(serverDate.year, serverDate.month, serverDate.day, hours, minutes, SERVER_TZ));
+            let instantMs = zonedToUtc(serverDate.year, serverDate.month, serverDate.day, hours, minutes, SERVER_TZ);
+            // El título lleva la fecha en UTC, pero la hora va en horario europeo:
+            // entre medianoche europea y medianoche UTC el título aún marca el día
+            // anterior y hay que avanzar uno.
+            if (dateKnown && instantMs < Date.UTC(serverDate.year, serverDate.month, serverDate.day)) {
+                instantMs = zonedToUtc(serverDate.year, serverDate.month, serverDate.day + 1, hours, minutes, SERVER_TZ);
+            }
+            const instant = new Date(instantMs);
             const convertedTime = new Intl.DateTimeFormat('en-US', {
                 timeZone: LOCAL_TZ, hour: 'numeric', minute: '2-digit', hour12: true,
             }).format(instant);
