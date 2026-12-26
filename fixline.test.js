@@ -1,4 +1,4 @@
-// Pruebas del tipo de update (Sección 9 de fixline.user.js). Sin dependencias:
+// Pruebas del tipo de update y del asunto (Sección 10) de fixline.user.js. Sin dependencias:
 //   node --test
 // El userscript no exporta nada, así que se extrae su código tal cual: si se
 // renombran estas piezas, la prueba falla al cargar en vez de pasar en falso.
@@ -20,8 +20,7 @@ function extract(from, to) {
 }
 
 const detectType = new Function(
-    extract('const TYPES = [', 'const LABELS =') +
-    extract('function typeFromText', 'async function readType') +
+    extract('const TYPES = [', '// SECTION 9') +
     'return detectType;'
 )();
 
@@ -52,4 +51,33 @@ const CASES = [
 
 for (const [text, expected] of CASES) {
     test(`${expected || '(sin tipo)'} ← ${text}`, () => assert.equal(detectType(text), expected));
+}
+
+const subjectForType = new Function(
+    extract('const DEFAULT_SUBJECT_PREFIX', 'whenReady(') + 'return subjectForType;'
+)();
+
+const REST = ' Vessel / Port, Berth-2 / Terminal / Client / Discharge / 123-26-00001';
+
+const SUBJECTS = [
+    // [comienzo, tipo, comienzo esperado]
+    ['AmSpec Update:', 'discharge', 'Discharge Update:'],
+    ['AmSpec Update:', 'berthing', 'Pre-Arrival Update:'],
+    ['AmSpec Update:', 'pre-arrival', 'Pre-Arrival Update:'],
+    ['AmSpec Update:', 'figures', 'Provisional Figures:'],
+    ['AmSpec Update:', '', 'AmSpec Update:'],
+    // Guardado con el tipo anterior y saludo cambiado después.
+    ['Arrival Update:', 'departure', 'Departure Update:'],
+    ['Departure Update:', 'departure', 'Departure Update:'],
+    ['Arrival Update:', '', 'AmSpec Update:'],
+    // Otros comienzos no se tocan.
+    ['CLIENT REF: 123 / AMSPEC UPDATE', 'arrival', 'CLIENT REF: 123 / AMSPEC UPDATE'],
+    ['URGENT - Arrival Update:', 'departure', 'URGENT - Arrival Update:'],
+    ['', 'arrival', ''],
+];
+
+for (const [before, type, after] of SUBJECTS) {
+    test(`asunto "${before}" + ${type || '(sin tipo)'} → "${after}"`, () => {
+        assert.equal(subjectForType(before + REST, type), after + REST);
+    });
 }

@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Fix Line Breaks - AMSPEC
 // @namespace    http://tampermonkey.net/
-// @version      4.30
-// @description  Limpieza de nodos de texto basura + conversión de zona horaria a Sydney + Import Table de varias tablas (una sección por título) + Import Update (Operation Details/Timings) + modo oscuro
+// @version      4.31
+// @description  Limpieza de nodos de texto basura + conversión de zona horaria a Sydney + Import Table de varias tablas (una sección por título) + Import Update (Operation Details/Timings) + asunto según el tipo de update + modo oscuro
 // @match        https://update.amspec.group/*
 // @grant        none
 // @run-at       document-start
@@ -1820,6 +1820,57 @@ whenReady(function() {
 });
 
 // ─────────────────────────────────────────────────────────────────────────
+// TIPO DE UPDATE SEGÚN EL SALUDO — lo usan las Secciones 9 (lista) y 10 (asunto)
+// ─────────────────────────────────────────────────────────────────────────
+
+// Orden de búsqueda dentro de la frase del saludo.
+const TYPES = [
+    ['berthing', 'Berthing', /berthing|prospect/i],
+    ['initial', 'Initial', /initial/i],
+    // Gana a Arrival porque empieza antes en la frase.
+    ['pre-arrival', 'Pre-Arrival', /\bpre[\s\-\u2010-\u2015]*arrival/i],
+    ['arrival', 'Arrival', /arrival/i],
+    ['discharge', 'Discharge', /discharg/i],
+    ['departure', 'Departure', /departure/i],
+];
+// Solo si la frase no nombra ninguno de los anteriores ("departure updates
+// and Provisional Figures" es Departure).
+const FALLBACK_TYPES = [
+    ['loading', 'Loading', /\bload(ing)?\b/i],
+    ['figures', 'Figures', /figures/i],
+];
+
+// Tipo según la frase del saludo; '' si no se reconoce (no se adivina). Se
+// corta en "for/vessel/of": "…arrival update for subject vessel discharging".
+function typeFromText(text) {
+    const phrases = text.matchAll(/please\s+(?:find|see)\s+(.{0,90})/gi);
+    for (const [, rest] of phrases) {
+        const subject = rest.split(/\b(?:for|vessel|of)\b|[.,:]/i)[0];
+        const found = TYPES
+            .map(([key, , re]) => ({ key, at: subject.search(re) }))
+            .filter(f => f.at >= 0)
+            .sort((a, b) => a.at - b.at)[0];
+        if (found) return found.key;
+        const fallback = FALLBACK_TYPES.find(([, , re]) => re.test(subject));
+        if (fallback) return fallback[0];
+    }
+    return '';
+}
+
+// El saludo a veces queda del update anterior ("discharge updates" en un
+// departure). El calado de salida con valores solo existe al terminar: en 110
+// enviados reales lo traían todos los Departure y ningún otro bien rotulado.
+// Berthing y Pre-Arrival quedan fuera: podrían citar el calado de salida del
+// puerto anterior.
+const BEFORE_ARRIVAL = ['berthing', 'pre-arrival'];
+const DEPARTURE_DRAFT = /Departure Draft\s*:?\s*Fwd\s*:?\s*\d/i;
+
+function detectType(text) {
+    const type = typeFromText(text);
+    return !BEFORE_ARRIVAL.includes(type) && DEPARTURE_DRAFT.test(text) ? 'departure' : type;
+}
+
+// ─────────────────────────────────────────────────────────────────────────
 // SECTION 9: LISTA DE DOCUMENTOS EN COLUMNAS + TIPO DE UPDATE
 // selection.php muestra cada documento como un solo texto largo con 9 datos
 // separados por " // ", y los updates de un mismo buque salen idénticos.
@@ -1847,22 +1898,6 @@ whenReady(function() {
     const SEPARATOR = /\s+\/\/\s+/;
     const REF_INDEX = 5;
 
-    // Orden de búsqueda dentro de la frase del saludo.
-    const TYPES = [
-        ['berthing', 'Berthing', /berthing|prospect/i],
-        ['initial', 'Initial', /initial/i],
-        // Gana a Arrival porque empieza antes en la frase.
-        ['pre-arrival', 'Pre-Arrival', /\bpre[\s\-\u2010-\u2015]*arrival/i],
-        ['arrival', 'Arrival', /arrival/i],
-        ['discharge', 'Discharge', /discharg/i],
-        ['departure', 'Departure', /departure/i],
-    ];
-    // Solo si la frase no nombra ninguno de los anteriores ("departure updates
-    // and Provisional Figures" es Departure).
-    const FALLBACK_TYPES = [
-        ['loading', 'Loading', /\bload(ing)?\b/i],
-        ['figures', 'Figures', /figures/i],
-    ];
     const LABELS = Object.fromEntries([...TYPES, ...FALLBACK_TYPES].map(([key, label]) => [key, label]));
 
     const CSS = `
@@ -2006,36 +2041,6 @@ whenReady(function() {
         try { localStorage.setItem(CACHE_KEY, JSON.stringify(known)); } catch { /* sin storage: vale solo para esta página */ }
     }
 
-    // Tipo según la frase del saludo; '' si no se reconoce (no se adivina). Se
-    // corta en "for/vessel/of": "…arrival update for subject vessel discharging".
-    function typeFromText(text) {
-        const phrases = text.matchAll(/please\s+(?:find|see)\s+(.{0,90})/gi);
-        for (const [, rest] of phrases) {
-            const subject = rest.split(/\b(?:for|vessel|of)\b|[.,:]/i)[0];
-            const found = TYPES
-                .map(([key, , re]) => ({ key, at: subject.search(re) }))
-                .filter(f => f.at >= 0)
-                .sort((a, b) => a.at - b.at)[0];
-            if (found) return found.key;
-            const fallback = FALLBACK_TYPES.find(([, , re]) => re.test(subject));
-            if (fallback) return fallback[0];
-        }
-        return '';
-    }
-
-    // El saludo a veces queda del update anterior ("discharge updates" en un
-    // departure). El calado de salida con valores solo existe al terminar: en 110
-    // enviados reales lo traían todos los Departure y ningún otro bien rotulado.
-    // Berthing y Pre-Arrival quedan fuera: podrían citar el calado de salida del
-    // puerto anterior.
-    const BEFORE_ARRIVAL = ['berthing', 'pre-arrival'];
-    const DEPARTURE_DRAFT = /Departure Draft\s*:?\s*Fwd\s*:?\s*\d/i;
-
-    function detectType(text) {
-        const type = typeFromText(text);
-        return !BEFORE_ARRIVAL.includes(type) && DEPARTURE_DRAFT.test(text) ? 'departure' : type;
-    }
-
     async function readType(url) {
         const response = await fetch(url, { credentials: 'same-origin' });
         // Sesión vencida: responde la página de login con 200.
@@ -2162,4 +2167,47 @@ whenReady(function() {
     }
 
     start();
+});
+
+// ─────────────────────────────────────────────────────────────────────────
+// SECTION 10: ASUNTO SEGÚN EL TIPO DE UPDATE
+// El servidor arma el asunto como "AmSpec Update: buque / puerto / …". En la vista
+// previa se cambia solo ese comienzo por el tipo que dice el saludo ("Discharge
+// Update: …"). Send lee el campo al hacer clic, así que sale lo que se ve.
+// - Se recalcula en cada vista previa: si el asunto quedó guardado con el tipo
+//   anterior y el saludo cambió, se corrige.
+// - Otro comienzo (formato propio de un cliente, asunto escrito a mano) no se toca.
+// ─────────────────────────────────────────────────────────────────────────
+
+const DEFAULT_SUBJECT_PREFIX = 'AmSpec Update';
+const SUBJECT_PREFIXES = {
+    berthing: 'Pre-Arrival Update', // los prospectos se envían antes de arribar
+    initial: 'Initial Update',
+    'pre-arrival': 'Pre-Arrival Update',
+    arrival: 'Arrival Update',
+    discharge: 'Discharge Update',
+    departure: 'Departure Update',
+    loading: 'Loading Update',
+    figures: 'Provisional Figures',
+};
+
+// Sin tipo reconocido vuelve al comienzo original: uno guardado de antes podría
+// ser falso.
+function subjectForType(subject, type) {
+    const m = subject.match(/^\s*([^:/]+?)\s*:/);
+    const known = [DEFAULT_SUBJECT_PREFIX, ...Object.values(SUBJECT_PREFIXES)];
+    if (!m || !known.some(prefix => prefix.toLowerCase() === m[1].toLowerCase())) return subject;
+    return (SUBJECT_PREFIXES[type] || DEFAULT_SUBJECT_PREFIX) + ':' + subject.slice(m[0].length);
+}
+
+whenReady(function() {
+    'use strict';
+
+    if (!window.location.pathname.endsWith('/preview.php')) return;
+
+    const input = document.getElementById('subject_input');
+    const mail = document.getElementById('container');
+    if (!input || !mail) return;
+    const subject = subjectForType(input.value, detectType(mail.textContent.replace(/\s+/g, ' ')));
+    if (subject !== input.value) input.value = subject;
 });
