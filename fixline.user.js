@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Fix Line Breaks - AMSPEC
 // @namespace    http://tampermonkey.net/
-// @version      4.31
+// @version      4.32
 // @description  Limpieza de nodos de texto basura + conversión de zona horaria a Sydney + Import Table de varias tablas (una sección por título) + Import Update (Operation Details/Timings) + asunto según el tipo de update + modo oscuro
 // @match        https://update.amspec.group/*
 // @grant        none
@@ -1825,10 +1825,10 @@ whenReady(function() {
 
 // Orden de búsqueda dentro de la frase del saludo.
 const TYPES = [
-    ['berthing', 'Berthing', /berthing|prospect/i],
     ['initial', 'Initial', /initial/i],
-    // Gana a Arrival porque empieza antes en la frase.
-    ['pre-arrival', 'Pre-Arrival', /\bpre[\s\-\u2010-\u2015]*arrival/i],
+    // Los prospectos de atraque se envían antes de arribar: son Pre-Arrival. Gana a
+    // Arrival porque empieza antes en la frase.
+    ['pre-arrival', 'Pre-Arrival', /berthing|prospect|\bpre[\s\-\u2010-\u2015]*arrival/i],
     ['arrival', 'Arrival', /arrival/i],
     ['discharge', 'Discharge', /discharg/i],
     ['departure', 'Departure', /departure/i],
@@ -1860,14 +1860,12 @@ function typeFromText(text) {
 // El saludo a veces queda del update anterior ("discharge updates" en un
 // departure). El calado de salida con valores solo existe al terminar: en 110
 // enviados reales lo traían todos los Departure y ningún otro bien rotulado.
-// Berthing y Pre-Arrival quedan fuera: podrían citar el calado de salida del
-// puerto anterior.
-const BEFORE_ARRIVAL = ['berthing', 'pre-arrival'];
+// Pre-Arrival queda fuera: podría citar el calado de salida del puerto anterior.
 const DEPARTURE_DRAFT = /Departure Draft\s*:?\s*Fwd\s*:?\s*\d/i;
 
 function detectType(text) {
     const type = typeFromText(text);
-    return !BEFORE_ARRIVAL.includes(type) && DEPARTURE_DRAFT.test(text) ? 'departure' : type;
+    return type !== 'pre-arrival' && DEPARTURE_DRAFT.test(text) ? 'departure' : type;
 }
 
 // ─────────────────────────────────────────────────────────────────────────
@@ -1891,7 +1889,7 @@ whenReady(function() {
     if (!window.location.pathname.endsWith('/selection.php')) return;
 
     const STYLE_ID = 'amspec-doc-list-style';
-    const CACHE_KEY = 'amspec_update_types_v3'; // subir al cambiar cómo se decide el tipo
+    const CACHE_KEY = 'amspec_update_types_v4'; // subir al cambiar cómo se decide el tipo
     const SEARCH_KEY = 'amspec_list_search';
     const MAX_PARALLEL = 2;
     const MAX_FAILURES = 3;
@@ -1940,7 +1938,6 @@ whenReady(function() {
             font-weight: 700;
             text-align: center;
         }
-        .amspec-type[data-type="berthing"]  { background: #e4e4e9; color: #45454f; }
         .amspec-type[data-type="initial"]   { background: #d6e6fb; color: #134a8e; }
         .amspec-type[data-type="pre-arrival"] { background: #fff; color: #5b2a9b; box-shadow: inset 0 0 0 1px #b79be0; }
         .amspec-type[data-type="arrival"]   { background: #e8dcf8; color: #5b2a9b; }
@@ -2181,7 +2178,6 @@ whenReady(function() {
 
 const DEFAULT_SUBJECT_PREFIX = 'AmSpec Update';
 const SUBJECT_PREFIXES = {
-    berthing: 'Pre-Arrival Update', // los prospectos se envían antes de arribar
     initial: 'Initial Update',
     'pre-arrival': 'Pre-Arrival Update',
     arrival: 'Arrival Update',

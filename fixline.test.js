@@ -34,7 +34,7 @@ const CASES = [
     ['Please find below pre\u2013arrival updates for subject vessel', 'pre-arrival'],
     ['Please find below arrival update for subject vessel discharging', 'arrival'],
     ['Please find below initial update for subject vessel', 'initial'],
-    ['Please find below berthing prospects prior arrival', 'berthing'],
+    ['Please find below berthing prospects prior arrival', 'pre-arrival'],
     ['Please find below discharge updates for subject vessel', 'discharge'],
     ['Please find below departure updates and Provisional Figures', 'departure'],
     ['Please find below loading update for subject vessel', 'loading'],
@@ -43,7 +43,7 @@ const CASES = [
     ['Please find below discharge updates for subject vessel.' + DRAFT, 'departure'],
     ['Please find below arrival updates for subject vessel.' + DRAFT, 'departure'],
     ['Please find below pre-arrival updates for subject vessel.' + DRAFT, 'pre-arrival'],
-    ['Please find below berthing prospects for subject vessel.' + DRAFT, 'berthing'],
+    ['Please find below berthing prospects for subject vessel.' + DRAFT, 'pre-arrival'],
     // Lo no reconocido no se adivina.
     ['Please find attached the documents for subject vessel', ''],
     ['Vessel arrival was delayed', ''],
@@ -62,7 +62,6 @@ const REST = ' Vessel / Port, Berth-2 / Terminal / Client / Discharge / 123-26-0
 const SUBJECTS = [
     // [comienzo, tipo, comienzo esperado]
     ['AmSpec Update:', 'discharge', 'Discharge Update:'],
-    ['AmSpec Update:', 'berthing', 'Pre-Arrival Update:'],
     ['AmSpec Update:', 'pre-arrival', 'Pre-Arrival Update:'],
     ['AmSpec Update:', 'figures', 'Provisional Figures:'],
     ['AmSpec Update:', '', 'AmSpec Update:'],
